@@ -1,118 +1,167 @@
-// Undervisited Radar: rank the Roblox games under 25,000 visits most likely
-// to pass 100,000 visits within the 30 days after the snapshot.
+// Undervisited Radar — rank the Roblox games under 25,000 total visits most
+// likely to pass 100,000 visits in the 30 days after the snapshot.
 //
-// How it works (fitted on the kit's 12 public practice snapshots):
-// Each eligible game gets a score from its own 14-day history. The daily
-// counts are noisy and one-day spikes fade within days, so the recent level
-// is the median of the last 7 days (a spike cannot lift a median). The
-// growth rate is the slope of log(daily+1) over the non-zero days, trusted
-// only as far as that log-line fits (R^2); the score projects the level
-// forward 30 days at that trusted rate. Young games get a bonus (new
-// launches break out far more often than old ones), and a game's share of
-// visits that became favorites plus its session length measure staying
-// power. The week's kind shows in the platform's own drift: when the whole
-// platform is flat or falling, nothing breaks out, so the answer is an
-// empty list (the only way to pass a no-breakout week). Otherwise the
-// number of picks follows how hot the week's top scores run: viral weeks
-// take 10, normal weeks 6, quiet weeks 3, because a wrong pick costs
-// points by pushing real breakouts down and widening the denominator.
+// Idea, fitted on the kit's 12 public practice snapshots. A game's own
+// 14-day history is all we get, and daily counts are noisy: a single big
+// day usually fades within days, so the recent level is the median of the
+// last 7 days (a spike cannot move a median). Growth is the slope of a
+// straight line fitted to log(daily + 1) on the days that are not zero,
+// and we only believe that slope as far as the line actually fits the
+// points (R-squared); the score projects the level 30 days ahead at the
+// believed rate. Fresh games break out far more often than old ones, so
+// age discounts the score, and the share of visits that turned into
+// favorites together with the average session length measures whether
+// players stick around once they arrive.
+//
+// The week itself decides how many names to return. In a week where the
+// whole platform is flat or drifting down, nothing breaks out, and the
+// only answer that passes such a week is an empty list — so when the
+// platform's first-week daily total versus its last-week total grows by
+// less than 7.5%, we return []. Otherwise we take 10, 6 or 3 names
+// depending on how strong the week's best scores look: a wrong pick costs
+// points twice, by pushing a real breakout down the list and by widening
+// the denominator the score is divided by, so a quiet week gets a short
+// list and only a hot week gets the full ten.
+//
+// Reads /input/<id>.in, writes {"ranked": [...]} to /output/<id>.out.
+// Node 22, standard library only. Deterministic: no randomness anywhere,
+// and ties break on the game id, so two runs write identical bytes.
+
 import { readdirSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 
-type Game = {
+const MAX_VISITS = 25000;
+const PROJECTION_DAYS = 30;
+const QUIET_TREND = 0.075;
+
+interface Game {
   id: string;
   visits: number;
   favorites: number;
   avg_session_min: number;
   days_since_release: number;
   daily_visits: number[];
-};
-
-function median(a: number[]): number {
-  const s = [...a].sort((x, y) => x - y);
-  const m = s.length >> 1;
-  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
 }
 
-function gameScore(g: Game): number {
-  const d = g.daily_visits;
-  const n = d.length;
-  const nz = d.map((x, i) => (x > 0 ? i : -1)).filter((i) => i >= 0);
-  let rate = 0;
-  let r2 = 0;
-  if (nz.length >= 3) {
-    const xs = nz;
-    const ys = nz.map((i) => Math.log(d[i] + 1));
-    const mx = xs.reduce((a, b) => a + b, 0) / xs.length;
-    const my = ys.reduce((a, b) => a + b, 0) / ys.length;
-    let den = 0;
-    let num = 0;
-    for (let k = 0; k < xs.length; k++) {
-      den += (xs[k] - mx) * (xs[k] - mx);
-      num += (xs[k] - mx) * (ys[k] - my);
+// Median of a list of numbers.
+function median(values: number[]): number {
+  const ordered = [...values].sort((a, b) => a - b);
+  const mid = ordered.length >> 1;
+  if (ordered.length % 2 === 1) return ordered[mid];
+  return (ordered[mid - 1] + ordered[mid]) / 2;
+}
+
+// Straight-line fit of log(daily + 1) against the day index, over the days
+// with a non-zero count. Returns the slope, how well the line fits
+// (R-squared, 0 when there is nothing to fit), and how many non-zero days
+// the fit rests on.
+function logTrend(daily: number[]): { slope: number; fit: number; days: number } {
+  const xs: number[] = [];
+  const ys: number[] = [];
+  for (let i = 0; i < daily.length; i++) {
+    if (daily[i] > 0) {
+      xs.push(i);
+      ys.push(Math.log(daily[i] + 1));
     }
-    rate = den ? num / den : 0;
-    let ssTot = 0;
-    let ssRes = 0;
-    for (let k = 0; k < xs.length; k++) {
-      ssTot += (ys[k] - my) * (ys[k] - my);
-      const fit = my + rate * (xs[k] - mx);
-      ssRes += (ys[k] - fit) * (ys[k] - fit);
-    }
-    r2 = ssTot > 0 ? 1 - ssRes / ssTot : 0;
   }
-  const level = median(d.slice(-7));
-  const r = Math.max(-0.1, Math.min(0.4, rate));
-  const trust = nz.length >= 5 ? r2 : 0.3;
-  const proj = Math.exp(r * 30 * trust);
-  const ageF = g.days_since_release <= 10 ? 1 : g.days_since_release <= 40 ? 0.7 : 0.5;
-  const fav = g.favorites / Math.max(g.visits, 1);
-  const qual = 1 + fav * 2 + (g.avg_session_min - 10) / 50;
-  return level * Math.sqrt(proj) * ageF * qual;
+  if (xs.length < 3) return { slope: 0, fit: 0, days: xs.length };
+  const n = xs.length;
+  const meanX = xs.reduce((a, b) => a + b, 0) / n;
+  const meanY = ys.reduce((a, b) => a + b, 0) / n;
+  let spread = 0;
+  let cross = 0;
+  for (let k = 0; k < n; k++) {
+    spread += (xs[k] - meanX) * (xs[k] - meanX);
+    cross += (xs[k] - meanX) * (ys[k] - meanY);
+  }
+  const slope = spread === 0 ? 0 : cross / spread;
+  let total = 0;
+  let residual = 0;
+  for (let k = 0; k < n; k++) {
+    const predicted = meanY + slope * (xs[k] - meanX);
+    total += (ys[k] - meanY) * (ys[k] - meanY);
+    residual += (ys[k] - predicted) * (ys[k] - predicted);
+  }
+  return { slope, fit: total > 0 ? 1 - residual / total : 0, days: n };
+}
+
+// One game's breakout score: recent level, projected forward at the
+// trusted growth rate, discounted by age, lifted by staying power.
+function breakoutScore(g: Game): number {
+  const daily = g.daily_visits;
+  const recent = median(daily.slice(-7));
+  const { slope, fit, days } = logTrend(daily);
+  // Clamp the daily growth rate to a sane band: a log-slope above 0.4 a
+  // day would mean doubling every other day, which the 30-day outcome
+  // never sustains, and below -0.1 a day the game is simply fading.
+  const rate = Math.max(-0.1, Math.min(0.4, slope));
+  // With fewer than 5 non-zero days the fit is too thin to trust, so fall
+  // back to a middling confidence instead of the raw R-squared.
+  const confidence = days >= 5 ? fit : 0.3;
+  // Project the level forward, then damp the projection: the raw
+  // exponential overshoots, so the score uses its square root.
+  const projected = Math.exp(rate * PROJECTION_DAYS * confidence);
+  // New launches break out far more often; past 40 days the discount
+  // flattens out.
+  const ageDiscount =
+    g.days_since_release <= 10 ? 1 : g.days_since_release <= 40 ? 0.7 : 0.5;
+  // Staying power: favorites per visit, plus session length around a
+  // 10-minute baseline.
+  const favoriteShare = g.favorites / Math.max(g.visits, 1);
+  const stickiness = 1 + favoriteShare * 2 + (g.avg_session_min - 10) / 50;
+  return recent * Math.sqrt(projected) * ageDiscount * stickiness;
+}
+
+// How much the whole platform's daily visits moved from the first week
+// of the window to the second, as a fraction of the first week. Needs a
+// full 14-day window; shorter snapshots have no trend to read.
+function platformTrend(games: Game[]): number | null {
+  const width = Math.max(0, ...games.map((g) => g.daily_visits.length));
+  if (width < 14) return null;
+  const totals = new Array<number>(width).fill(0);
+  for (const g of games) {
+    for (let i = 0; i < g.daily_visits.length; i++) {
+      totals[i] += g.daily_visits[i] || 0;
+    }
+  }
+  const firstWeek = totals.slice(0, 7).reduce((a, b) => a + b, 0) / 7;
+  const lastWeek = totals.slice(-7).reduce((a, b) => a + b, 0) / 7;
+  if (firstWeek <= 0) return 0;
+  return (lastWeek - firstWeek) / firstWeek;
 }
 
 function main(): void {
   const inDir = "/input";
   const outDir = "/output";
-  const files = readdirSync(inDir).filter((f) => f.endsWith(".in"));
-  if (files.length === 0) throw new Error("no .in file in /input");
-  const inFile = files[0];
-  const id = inFile.replace(/\.in$/, "");
-  const snap = JSON.parse(readFileSync(join(inDir, inFile), "utf8"));
-  const games: Game[] = snap.games;
+  const inFiles = readdirSync(inDir).filter((f) => f.endsWith(".in"));
+  if (inFiles.length === 0) throw new Error("no .in file in /input");
+  const inFile = inFiles[0];
+  const caseId = inFile.replace(/\.in$/, "");
+  const snapshot = JSON.parse(readFileSync(join(inDir, inFile), "utf8"));
+  const games: Game[] = snapshot.games;
 
-  const scored: [number, string][] = [];
-  for (const g of games) {
-    if (g.visits >= 25000) continue;
-    scored.push([gameScore(g), g.id]);
-  }
-  scored.sort((a, b) => b[0] - a[0]);
+  const ranked = games
+    .filter((g) => g.visits < MAX_VISITS)
+    .map((g) => ({ id: g.id, score: breakoutScore(g) }))
+    .sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 
   let picks: string[] = [];
-  let quiet = false;
-  // Platform drift needs a full 14-day window; shorter snapshots (the
-  // brief's 7-day example) skip the quiet-week test entirely.
-  const n = Math.max(0, ...games.map((g) => g.daily_visits.length));
-  if (n >= 14) {
-    const tot: number[] = new Array(n).fill(0);
-    for (const g of games) {
-      for (let i = 0; i < g.daily_visits.length; i++) tot[i] += g.daily_visits[i] || 0;
-    }
-    const first = tot.slice(0, 7).reduce((a, b) => a + b, 0) / 7;
-    const last = tot.slice(-7).reduce((a, b) => a + b, 0) / 7;
-    const trend = first > 0 ? (last - first) / first : 0;
-    quiet = trend < 0.075;
-  }
-  if (!quiet) {
-    const top10mean =
-      scored.length === 0
+  const trend = platformTrend(games);
+  // A flat or falling platform means a week where nothing breaks out:
+  // the only passing answer is the empty list. A short snapshot (the
+  // brief's 7-day example) has no trend, so it skips this gate.
+  if (trend === null || trend >= QUIET_TREND) {
+    const take = Math.min(10, ranked.length);
+    const topMean =
+      take === 0
         ? 0
-        : scored.slice(0, 10).reduce((a, b) => a + b[0], 0) / Math.min(10, scored.length);
-    const k = top10mean > 6000 ? 10 : top10mean > 2500 ? 6 : 3;
-    picks = scored.slice(0, k).map(([, id]) => id);
+        : ranked.slice(0, take).reduce((sum, g) => sum + g.score, 0) / take;
+    const count = topMean > 6000 ? 10 : topMean > 2500 ? 6 : 3;
+    picks = ranked.slice(0, count).map((g) => g.id);
   }
+
   mkdirSync(outDir, { recursive: true });
-  writeFileSync(join(outDir, id + ".out"), JSON.stringify({ ranked: picks }) + "\n", "utf8");
+  writeFileSync(join(outDir, caseId + ".out"), JSON.stringify({ ranked: picks }) + "\n", "utf8");
 }
 
 main();
